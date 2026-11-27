@@ -1,0 +1,64 @@
+name: 삼성전자 EPS/BPS 조회
+
+on:
+  workflow_dispatch:
+    inputs:
+      end_year:
+        description: "마지막 사업연도 (비워두면 자동: 최근 제출된 사업보고서 연도)"
+        required: false
+        default: ""
+      years:
+        description: "조회 연수"
+        required: false
+        default: "10"
+      adjust_split:
+        description: "2018년 액면분할(50:1) 이전 값을 분할 후 기준으로 환산"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: DART에서 EPS/BPS 조회
+        env:
+          DART_API_KEY: ${{ secrets.DART_API_KEY }}
+          END_YEAR: ${{ inputs.end_year }}
+          YEARS: ${{ inputs.years }}
+          ADJUST_SPLIT: ${{ inputs.adjust_split }}
+        run: |
+          if [ -z "$DART_API_KEY" ]; then
+            echo "::error::저장소 Settings > Secrets and variables > Actions 에 DART_API_KEY 를 등록하세요."
+            exit 1
+          fi
+          ARGS=(--years "${YEARS:-10}" --out samsung_bps_eps.csv)
+          [ -n "$END_YEAR" ] && ARGS+=(--end-year "$END_YEAR")
+          [ "$ADJUST_SPLIT" = "false" ] && ARGS+=(--no-adjust-split)
+          python samsung_bps_eps.py "${ARGS[@]}" | tee result.txt
+
+      - name: 결과 요약 표시
+        if: always()
+        run: |
+          if [ -f result.txt ]; then
+            { echo '### 삼성전자 EPS / BPS'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: CSV 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: samsung_bps_eps
+          path: samsung_bps_eps.csv
+          if-no-files-found: ignore
