@@ -3,9 +3,9 @@
 
 데이터 출처
   - 실적(A)      : OpenDART API (사업보고서, 연결재무제표 우선·없으면 별도)
-  - 컨센서스(E)  : FnGuide Company Guide 'Financial Highlight' 연간 추정치
+  - 컨센서스(E)  : 네이버 증권 연간 재무 컨센서스(추정치)
   - 자체 추정(M) : 컨센서스가 없는 연도·항목을 과거 실적 기반 모델로 채움
-                   ROE = 최근 5년 평균 ROE(또는 마지막 컨센서스 ROE)
+                   ROE = 최근 5개 연도(실적+컨센서스) 평균 ROE
                    EPS = ROE × 전년 BPS,  BPS = 전년 BPS + EPS − DPS(평균 배당성향)
 
 계산식
@@ -171,44 +171,28 @@ def parse_fin(rows: list[dict]) -> dict:
     return out
 
 
-# ───────────────────────── FnGuide 컨센서스 ─────────────────────────
-def fetch_consensus(stock_code: str) -> tuple[dict[int, dict], str]:
-    """FnGuide Financial Highlight(연간)의 추정(E) 연도 → {연도: {eps,bps,roe,dps}}"""
-    import pandas as pd  # 컨센서스 수집에만 필요
+# ───────────────────────── 컨센서스 (네이버 증권) ─────────────────────────
+NAVER_URL = "https://m.stock.naver.com/api/stock/{code}/finance/annual"
+CONS_FIELDS = {"eps": ("EPS",), "bps": ("BPS",), "roe": ("ROE",), "dps": ("주당배당금", "DPS")}
 
-    url = (f"https://comp.fnguide.com/SVO2/ASP/SVD_Main.asp?pGB=1&gicode=A{stock_code}"
-           "&cID=&MenuYn=Y&ReportGB=&NewMenuID=101&stkGb=701")
+
+def fetch_consensus(stock_code: str) -> tuple[dict[int, dict], str]:
+    """네이버 증권 연간 재무 중 컨센서스(추정) 연도 → {연도: {eps,bps,roe,dps}}"""
+    url = NAVER_URL.format(code=stock_code)
     r = requests.get(url, headers=UA, timeout=30)
     r.raise_for_status()
-    r.encoding = "utf-8"
-    tables = pd.read_html(io.StringIO(r.text))
-
-    def is_annual_highlight(t) -> bool:
-        cols = [" ".join(map(str, c)) if isinstance(c, tuple) else str(c) for c in t.columns]
-        first = t.iloc[:, 0].astype(str).map(_norm)
-        return (any("Annual" in c for c in cols)
-                and first.str.startswith("EPS").any() and first.str.startswith("BPS").any())
-
-    candidates = [t for t in tables if is_annual_highlight(t)]
-    if not candidates:
-        return {}, url
-    # 연결(IFRS 연결) 표가 먼저 나온다
-    t = candidates[0]
+    info = r.json().get("financeInfo") or {}
+    keys = {t["key"]: int(t["key"][:4]) for t in info.get("trTitleList", [])
+            if t.get("isConsensus") == "Y" and str(t.get("key", ""))[:4].isdigit()}
+    rows = {_norm(row.get("title")): row.get("columns", {}) for row in info.get("rowList", [])}
     result: dict[int, dict] = {}
-    labels = t.iloc[:, 0].astype(str).map(_norm)
-
-    def row_of(prefix):
-        idx = labels[labels.str.startswith(prefix)].index
-        return t.loc[idx[0]] if len(idx) else None
-
-    rows = {"eps": row_of("EPS"), "bps": row_of("BPS"), "roe": row_of("ROE"), "dps": row_of("DPS")}
-    for col in t.columns[1:]:
-        label = col[-1] if isinstance(col, tuple) else str(col)
-        m = re.search(r"(20\d{2})/\d{2}", label)
-        if not m or "(E)" not in label.replace(" ", ""):
-            continue
-        year = int(m.group(1))
-        result[year] = {k: (num(v[col]) if v is not None else None) for k, v in rows.items()}
+    for key, year in keys.items():
+        vals = {}
+        for field, titles in CONS_FIELDS.items():
+            cols = next((rows[t] for t in titles if t in rows), {})
+            vals[field] = num((cols.get(key) or {}).get("value"))
+        if any(v is not None for v in vals.values()):
+            result[year] = vals
     return result, url
 
 
@@ -292,26 +276,25 @@ def build_forecast(actuals: list[YearRow], consensus: dict[int, dict], n: int) -
     if not valid:
         return [], {}
     last = valid[-1]
-    roes = [r.roe for r in valid[-5:] if r.roe is not None]
+    years = range(last.year + 1, last.year + n + 1)
+    # 자체추정 가정: ROE = 최근 5개 연도(실적 + 컨센서스) 평균, 배당성향 = 최근 5년 실적 평균
+    recent_roe = [r.roe for r in valid if r.roe is not None]
+    recent_roe += [consensus[y]["roe"] for y in years if consensus.get(y, {}).get("roe") is not None]
+    recent_roe = recent_roe[-5:]
     payouts = [r.dps / r.eps for r in valid[-5:] if r.dps is not None and r.eps and r.eps > 0]
     assume = {
-        "roe": sum(roes) / len(roes) if roes else 0.0,
+        "roe": sum(recent_roe) / len(recent_roe) if recent_roe else 0.0,
         "payout": min(max(sum(payouts) / len(payouts), 0.0), 1.0) if payouts else 0.0,
-        "roe_src": "최근 5년 평균 ROE",
+        "roe_src": f"최근 {len(recent_roe)}개 연도(실적+컨센서스) 평균 ROE",
     }
-    out, prev_bps, last_cons_roe = [], last.bps, None
-    for y in range(last.year + 1, last.year + n + 1):
+    out, prev_bps = [], last.bps
+    for y in years:
         c = consensus.get(y, {})
         row = YearRow(year=y, kind="E" if c else "M")
         filled = []
-        roe = c.get("roe")
-        if roe is not None:
-            last_cons_roe = roe
-        roe_m = last_cons_roe if last_cons_roe is not None else assume["roe"]
-
         row.eps = c.get("eps")
         if row.eps is None:
-            row.eps = prev_bps * roe_m / 100
+            row.eps = prev_bps * assume["roe"] / 100
             filled.append("EPS")
         row.dps = c.get("dps")
         if row.dps is None:
@@ -321,9 +304,10 @@ def build_forecast(actuals: list[YearRow], consensus: dict[int, dict], n: int) -
         if row.bps is None:
             row.bps = prev_bps + row.eps - row.dps
             filled.append("BPS")
-        row.roe = roe
+        row.roe = c.get("roe")
         if row.roe is None:
-            row.roe = row.eps / ((prev_bps + row.bps) / 2) * 100 if prev_bps + row.bps else None
+            avg = (prev_bps + row.bps) / 2
+            row.roe = row.eps / avg * 100 if avg else None
             filled.append("ROE")
         if c and filled:
             row.notes.append("자체추정 보완: " + ", ".join(filled))
@@ -346,10 +330,10 @@ def write_xls(path: str, stock_code: str, name: str, rows: list[YearRow], assume
     font = "font: name 맑은 고딕, height 200;"
     title = xlwt.easyxf("font: name 맑은 고딕, height 280, bold on;")
     head = xlwt.easyxf(font + "font: bold on, colour white; pattern: pattern solid, fore_colour dark_blue;"
-                       "align: horiz center, vert center; borders: thin 1;")
+                       "align: horiz center, vert center; borders: left thin, right thin, top thin, bottom thin;")
     styles = {}
     for kind, colour in (("A", "white"), ("E", "light_yellow"), ("M", "light_turquoise")):
-        base = font + f"pattern: pattern solid, fore_colour {colour}; borders: thin 1;"
+        base = font + f"pattern: pattern solid, fore_colour {colour}; borders: left thin, right thin, top thin, bottom thin;"
         styles[kind] = {
             "txt": xlwt.easyxf(base + "align: horiz center;"),
             "won": xlwt.easyxf(base, num_format_str="#,##0"),
@@ -361,7 +345,7 @@ def write_xls(path: str, stock_code: str, name: str, rows: list[YearRow], assume
     ws = wb.add_sheet("EPS_BPS_ROE")
     ws.write(0, 0, f"{name} ({stock_code})  EPS · BPS · ROE", title)
     ws.write(1, 0, f"작성일 {dt.date.today():%Y-%m-%d}  |  실적: OpenDART 사업보고서  |  "
-                   f"전망: FnGuide 컨센서스(E), 부족분 자체추정(M)", xlwt.easyxf(font))
+                   f"전망: 네이버 증권 컨센서스(E), 부족분 자체추정(M)", xlwt.easyxf(font))
     headers = ["연도", "구분", "EPS(원)", "BPS(원)", "ROE(%)", "DPS(원)",
                "지배주주순이익(백만원)", "지배지분(백만원)", "유통주식수(주)", "재무제표", "비고"]
     widths = [8, 10, 12, 12, 10, 10, 20, 18, 18, 9, 40]
@@ -394,17 +378,17 @@ def write_xls(path: str, stock_code: str, name: str, rows: list[YearRow], assume
         ("BPS(실적)", "지배기업 소유주지분 ÷ (발행주식총수 − 자기주식수), 보통주+우선주 기준"),
         ("ROE(실적)", "지배주주순이익 ÷ 평균 지배기업 소유주지분(기초·기말) × 100"),
         ("주식수 변동", "액면분할·무상증자 등은 다음 해 보고서의 전기 EPS와 비교해 과거 주당 값을 자동 환산"),
-        ("컨센서스(E)", f"FnGuide Financial Highlight 연간 추정치 ({cons_note})"),
+        ("컨센서스(E)", f"네이버 증권 연간 재무 컨센서스 ({cons_note})"),
         ("컨센서스 URL", cons_url),
         ("자체추정(M)", "EPS = ROE가정 × 전년 BPS, BPS = 전년 BPS + EPS − DPS, DPS = EPS × 평균 배당성향"),
-        ("ROE 가정", f"마지막 컨센서스 ROE, 없으면 {assume.get('roe_src', '')} = {assume.get('roe', 0):.2f}%"),
+        ("ROE 가정", f"{assume.get('roe_src', '')} = {assume.get('roe', 0):.2f}%"),
         ("배당성향 가정", f"최근 5년 평균 DPS/EPS = {assume.get('payout', 0) * 100:.1f}%"),
         ("주의", "전망치는 참고용이며 투자 판단의 근거로 사용할 수 없습니다."),
     ]
     ws2.col(0).width = 256 * 16
     ws2.col(1).width = 256 * 100
     for r, (a, b) in enumerate(lines):
-        st = head if r == 0 else xlwt.easyxf(font + "borders: thin 1;")
+        st = head if r == 0 else xlwt.easyxf(font + "borders: left thin, right thin, top thin, bottom thin;")
         ws2.write(r, 0, a, st)
         ws2.write(r, 1, b, st)
     wb.save(path)
@@ -435,7 +419,7 @@ def main() -> int:
     end = args.end_year or latest_annual_year(dart, corp)
     actuals = collect_actuals(dart, corp, end, args.years)
 
-    print("[2/3] FnGuide 컨센서스 조회")
+    print("[2/3] 네이버 증권 컨센서스 조회")
     try:
         consensus, cons_url = fetch_consensus(code)
         cons_note = f"{len(consensus)}개 연도 수집" if consensus else "추정치 없음"

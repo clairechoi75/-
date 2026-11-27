@@ -1,20 +1,20 @@
-name: 삼성전자 EPS/BPS 조회
+name: EPS·BPS·ROE 조회 (10년 실적 + 3년 전망)
 
 on:
   workflow_dispatch:
     inputs:
-      end_year:
-        description: "마지막 사업연도 (비워두면 자동: 최근 제출된 사업보고서 연도)"
-        required: false
-        default: ""
+      stock_code:
+        description: "종목코드 6자리 (예: 005930 삼성전자, 000660 SK하이닉스)"
+        required: true
+        default: "005930"
       years:
-        description: "조회 연수"
+        description: "실적 연수"
         required: false
         default: "10"
-      adjust_split:
-        description: "2018년 액면분할(50:1) 이전 값을 분할 후 기준으로 환산"
-        type: boolean
-        default: true
+      forecast:
+        description: "전망 연수"
+        required: false
+        default: "3"
 
 permissions:
   contents: read
@@ -32,33 +32,32 @@ jobs:
       - name: 패키지 설치
         run: pip install -r requirements.txt
 
-      - name: DART에서 EPS/BPS 조회
+      - name: 데이터 수집 및 .xls 작성
+        id: run
         env:
           DART_API_KEY: ${{ secrets.DART_API_KEY }}
-          END_YEAR: ${{ inputs.end_year }}
+          STOCK_CODE: ${{ inputs.stock_code }}
           YEARS: ${{ inputs.years }}
-          ADJUST_SPLIT: ${{ inputs.adjust_split }}
+          FORECAST: ${{ inputs.forecast }}
         run: |
           if [ -z "$DART_API_KEY" ]; then
             echo "::error::저장소 Settings > Secrets and variables > Actions 에 DART_API_KEY 를 등록하세요."
             exit 1
           fi
-          ARGS=(--years "${YEARS:-10}" --out samsung_bps_eps.csv)
-          [ -n "$END_YEAR" ] && ARGS+=(--end-year "$END_YEAR")
-          [ "$ADJUST_SPLIT" = "false" ] && ARGS+=(--no-adjust-split)
-          python samsung_bps_eps.py "${ARGS[@]}" | tee result.txt
+          python dart_valuation.py "$STOCK_CODE" --years "${YEARS:-10}" --forecast "${FORECAST:-3}" | tee result.txt
 
       - name: 결과 요약 표시
         if: always()
         run: |
           if [ -f result.txt ]; then
-            { echo '### 삼성전자 EPS / BPS'; echo '```'; cat result.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+            { echo "### EPS · BPS · ROE (${{ inputs.stock_code }})"; echo '```'; cat result.txt; echo '```';
+              echo '아래 **Artifacts** 에서 .xls 파일을 내려받으세요.'; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: CSV 업로드
+      - name: .xls 업로드
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: samsung_bps_eps
-          path: samsung_bps_eps.csv
+          name: EPS_BPS_ROE_${{ inputs.stock_code }}
+          path: "*.xls"
           if-no-files-found: ignore
