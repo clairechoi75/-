@@ -38,6 +38,7 @@ import requests
 
 DART = "https://opendart.fss.or.kr/api"
 REPORT_ANNUAL = "11011"
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".dart_valuation")
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
 
@@ -94,12 +95,25 @@ class Dart:
         return data.get("list", [])
 
     def find_corp(self, stock_code: str) -> tuple[str, str]:
-        """종목코드(6자리) → (DART 고유번호, 회사명)"""
-        r = self.session.get(f"{DART}/corpCode.xml", params={"crtfc_key": self.key}, timeout=60)
-        r.raise_for_status()
-        if not r.content.startswith(b"PK"):
-            raise DartError(f"고유번호 파일을 받지 못했습니다: {r.text[:200]}")
-        with zipfile.ZipFile(io.BytesIO(r.content)) as z:
+        """종목코드(6자리) → (DART 고유번호, 회사명). 고유번호 파일은 7일간 캐시"""
+        cache = os.path.join(CACHE_DIR, "corpCode.zip")
+        content = None
+        if os.path.exists(cache) and time.time() - os.path.getmtime(cache) < 7 * 86400:
+            with open(cache, "rb") as fh:
+                content = fh.read()
+        if not content:
+            r = self.session.get(f"{DART}/corpCode.xml", params={"crtfc_key": self.key}, timeout=120)
+            r.raise_for_status()
+            if not r.content.startswith(b"PK"):
+                raise DartError(f"고유번호 파일을 받지 못했습니다 (인증키 확인): {r.text[:200]}")
+            content = r.content
+            try:
+                os.makedirs(CACHE_DIR, exist_ok=True)
+                with open(cache, "wb") as fh:
+                    fh.write(content)
+            except OSError:
+                pass
+        with zipfile.ZipFile(io.BytesIO(content)) as z:
             root = ET.fromstring(z.read(z.namelist()[0]))
         for item in root.iter("list"):
             if (item.findtext("stock_code") or "").strip() == stock_code:
@@ -395,6 +409,46 @@ def write_xls(path: str, stock_code: str, name: str, rows: list[YearRow], assume
 
 
 # ───────────────────────── 실행 ─────────────────────────
+def run(stock_code: str, api_key: str, years: int = 10, forecast_years: int = 3,
+        end_year: int | None = None, out: str | None = None, out_dir: str = ".", log=print) -> str:
+    """수집 → 계산 → .xls 저장. 저장한 파일 경로를 반환"""
+    code = stock_code.strip().zfill(6)
+    if not re.fullmatch(r"\d{6}", code):
+        raise ValueError("종목코드는 6자리 숫자여야 합니다.")
+    if not api_key:
+        raise ValueError("DART API 인증키가 필요합니다.")
+
+    dart = Dart(api_key.strip())
+    log("[1/3] DART 고유번호 확인")
+    corp, name = dart.find_corp(code)
+    log(f"      {name} ({code})")
+    end = end_year or latest_annual_year(dart, corp)
+    actuals = collect_actuals(dart, corp, end, years, log=log)
+
+    log("[2/3] 네이버 증권 컨센서스 조회")
+    try:
+        consensus, cons_url = fetch_consensus(code)
+        cons_note = f"{len(consensus)}개 연도 수집" if consensus else "추정치 없음"
+    except Exception as e:  # 컨센서스 실패해도 자체추정으로 계속
+        consensus, cons_url, cons_note = {}, "", f"수집 실패: {e}"
+    log(f"      {cons_note}")
+    fc, assume = build_forecast(actuals, consensus, forecast_years)
+
+    rows = actuals + fc
+    path = out or os.path.join(out_dir, f"{code}_{re.sub(r'[^0-9A-Za-z가-힣]', '', name)}_EPS_BPS_ROE.xls")
+    write_xls(path, code, name, rows, assume, cons_url, cons_note)
+
+    log("[3/3] 결과")
+    log(f"{'연도':>8} {'구분':<6} {'EPS':>10} {'BPS':>10} {'ROE(%)':>8}  비고")
+    f = lambda v, d=0: "-" if v is None else f"{v:,.{d}f}"
+    for r in rows:
+        y = f"{r.year}" + ("" if r.kind == "A" else "(E)")
+        log(f"{y:>8} {KIND_LABEL[r.kind]:<6} {f(r.eps):>10} {f(r.bps):>10} {f(r.roe, 2):>8}  "
+            f"{' / '.join(r.notes)}")
+    log(f"\n저장: {os.path.abspath(path)}")
+    return path
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="종목코드로 10년 실적 + 3년 전망 EPS/BPS/ROE를 .xls로 저장")
     p.add_argument("stock_code", help="6자리 종목코드 (예: 005930)")
@@ -404,45 +458,11 @@ def main() -> int:
     p.add_argument("--end-year", type=int, help="마지막 실적 연도 (기본: 최근 사업보고서)")
     p.add_argument("--out", help="출력 파일 (.xls)")
     args = p.parse_args()
-
-    code = args.stock_code.strip().zfill(6)
-    if not re.fullmatch(r"\d{6}", code):
-        print("종목코드는 6자리 숫자여야 합니다.", file=sys.stderr)
-        return 1
-    if not args.api_key:
-        print("DART API 키가 필요합니다 (--api-key 또는 DART_API_KEY).", file=sys.stderr)
-        return 1
-
-    dart = Dart(args.api_key)
-    corp, name = dart.find_corp(code)
-    print(f"[1/3] {name} ({code}) · DART 고유번호 {corp}")
-    end = args.end_year or latest_annual_year(dart, corp)
-    actuals = collect_actuals(dart, corp, end, args.years)
-
-    print("[2/3] 네이버 증권 컨센서스 조회")
     try:
-        consensus, cons_url = fetch_consensus(code)
-        cons_note = f"{len(consensus)}개 연도 수집" if consensus else "추정치 없음"
-    except Exception as e:  # 컨센서스 실패해도 자체추정으로 계속
-        consensus, cons_url, cons_note = {}, "", f"수집 실패: {e}"
-    print(f"      {cons_note}")
-    forecast, assume = build_forecast(actuals, consensus, args.forecast)
-
-    rows = actuals + forecast
-    out = args.out or f"{code}_{re.sub(r'[^0-9A-Za-z가-힣]', '', name)}_EPS_BPS_ROE.xls"
-    write_xls(out, code, name, rows, assume, cons_url, cons_note)
-
-    print("[3/3] 결과")
-    print(f"{'연도':>8} {'구분':<6} {'EPS':>10} {'BPS':>10} {'ROE(%)':>8}  비고")
-    f = lambda v, d=0: "-" if v is None else f"{v:,.{d}f}"
-    for r in rows:
-        y = f"{r.year}" + ("" if r.kind == "A" else "(E)")
-        print(f"{y:>8} {KIND_LABEL[r.kind]:<6} {f(r.eps):>10} {f(r.bps):>10} {f(r.roe, 2):>8}  "
-              f"{' / '.join(r.notes)}")
-    print(f"\n저장: {out}")
-    if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
-            fh.write(f"file={out}\n")
+        run(args.stock_code, args.api_key, args.years, args.forecast, args.end_year, args.out)
+    except (ValueError, DartError, requests.RequestException) as e:
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
     return 0
 
 

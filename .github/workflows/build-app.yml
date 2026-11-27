@@ -1,0 +1,76 @@
+name: 앱 빌드 및 배포 (Windows / Mac)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "버전 (예: 1.0.0)"
+        required: true
+        default: "1.0.0"
+
+permissions:
+  contents: write   # Release 생성용
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            asset: DartValuation-windows.zip
+          - os: macos-latest
+            asset: DartValuation-mac.zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 패키지 설치
+        run: pip install -r requirements.txt pyinstaller
+      - name: 실행파일 빌드
+        shell: bash
+        run: |
+          pyinstaller --onefile --name DartValuation --hidden-import xlwt --noconfirm app.py
+          mkdir -p package
+          cp dist/DartValuation* package/
+          cp 사용설명서.txt package/
+      - name: 압축 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path package/* -DestinationPath ${{ matrix.asset }}
+      - name: 압축 (Mac)
+        if: runner.os == 'macOS'
+        run: cd package && zip -r ../${{ matrix.asset }} .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ inputs.version }}
+          name: DartValuation v${{ inputs.version }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            DartValuation-windows.zip
+            DartValuation-mac.zip
+          body: |
+            종목코드를 넣으면 최근 10년 실적 + 향후 3년 전망 EPS·BPS·ROE 엑셀(.xls)을 만드는 프로그램입니다.
+
+            **내려받기**: 아래 Assets 에서 Windows는 `DartValuation-windows.zip`, Mac은 `DartValuation-mac.zip`
+
+            **준비물**: OpenDART 인증키 (https://opendart.fss.or.kr 에서 무료 발급, 각자 발급)
+
+            **사용법**
+            - 더블클릭 → 창에서 종목코드·인증키 입력 → [엑셀 만들기]
+            - 명령줄: `DartValuation 005930` (여러 종목: `DartValuation 005930 000660`)
+
+            자세한 내용은 zip 안의 `사용설명서.txt` 참고. 전망치는 참고용이며 투자 판단의 근거가 아닙니다.
