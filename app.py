@@ -22,7 +22,7 @@ import requests
 import dart_valuation as core
 
 APP_NAME = "DartValuation"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 KEY_FILE = os.path.join(core.CACHE_DIR, "api_key.txt")
 
 
