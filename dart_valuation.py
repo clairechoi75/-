@@ -3,6 +3,7 @@
 
 데이터 출처
   - 실적(A)      : OpenDART API (사업보고서, 연결재무제표 우선·없으면 별도)
+                   DART에 없는 연도는 다음 해 보고서의 전기값 → 네이버 증권 순으로 보완
   - 컨센서스(E)  : 네이버 증권 연간 재무 컨센서스(추정치)
   - 자체 추정(M) : 컨센서스가 없는 연도·항목을 과거 실적 기반 모델로 채움
                    ROE = 최근 5개 연도(실적+컨센서스) 평균 ROE
@@ -174,7 +175,7 @@ def parse_fin(rows: list[dict]) -> dict:
     eq_t = lambda n: "지배기업" in n and "소유주" in n and "지분" in n
     ni_t = lambda n: "지배기업" in n and "소유주" in n and ("순이익" in n or "순손익" in n)
     out = {}
-    for key, col in (("cur", "thstrm_amount"), ("prev", "frmtrm_amount")):
+    for key, col in (("cur", "thstrm_amount"), ("prev", "frmtrm_amount"), ("prev2", "bfefrmtrm_amount")):
         eq = _pick(rows, ("BS",), EQUITY_IDS, eq_t, col)
         if eq is None:  # 별도재무제표: 지배지분 구분 없음 → 자본총계
             eq = _pick(rows, ("BS",), TOTAL_EQUITY_IDS, lambda n: n == "자본총계", col)
@@ -185,29 +186,41 @@ def parse_fin(rows: list[dict]) -> dict:
     return out
 
 
-# ───────────────────────── 컨센서스 (네이버 증권) ─────────────────────────
+# ───────────────────────── 네이버 증권 (실적 보완 + 컨센서스) ─────────────────────────
 NAVER_URL = "https://m.stock.naver.com/api/stock/{code}/finance/annual"
-CONS_FIELDS = {"eps": ("EPS",), "bps": ("BPS",), "roe": ("ROE",), "dps": ("주당배당금", "DPS")}
+NAVER_FIELDS = {"eps": ("EPS",), "bps": ("BPS",), "roe": ("ROE",), "dps": ("주당배당금", "DPS"),
+                "ni": ("지배주주순이익",)}
 
 
-def fetch_consensus(stock_code: str) -> tuple[dict[int, dict], str]:
-    """네이버 증권 연간 재무 중 컨센서스(추정) 연도 → {연도: {eps,bps,roe,dps}}"""
+def fetch_naver(stock_code: str) -> tuple[dict[int, dict], dict[int, dict], str]:
+    """네이버 증권 연간 재무 → (실적 {연도: 값}, 컨센서스 {연도: 값}, URL)
+    값: eps·bps·dps(원), roe(%), ni(지배주주순이익, 원)"""
     url = NAVER_URL.format(code=stock_code)
     r = requests.get(url, headers=UA, timeout=30)
     r.raise_for_status()
     info = r.json().get("financeInfo") or {}
-    keys = {t["key"]: int(t["key"][:4]) for t in info.get("trTitleList", [])
-            if t.get("isConsensus") == "Y" and str(t.get("key", ""))[:4].isdigit()}
     rows = {_norm(row.get("title")): row.get("columns", {}) for row in info.get("rowList", [])}
-    result: dict[int, dict] = {}
-    for key, year in keys.items():
+    actual: dict[int, dict] = {}
+    consensus: dict[int, dict] = {}
+    for t in info.get("trTitleList", []):
+        key = str(t.get("key", ""))
+        if not key[:4].isdigit():
+            continue
         vals = {}
-        for field, titles in CONS_FIELDS.items():
-            cols = next((rows[t] for t in titles if t in rows), {})
+        for field, titles in NAVER_FIELDS.items():
+            cols = next((rows[x] for x in titles if x in rows), {})
             vals[field] = num((cols.get(key) or {}).get("value"))
+        if vals["ni"] is not None:
+            vals["ni"] *= 1e8  # 억원 → 원
         if any(v is not None for v in vals.values()):
-            result[year] = vals
-    return result, url
+            (consensus if t.get("isConsensus") == "Y" else actual)[int(key[:4])] = vals
+    return actual, consensus, url
+
+
+def fetch_consensus(stock_code: str) -> tuple[dict[int, dict], str]:
+    """하위호환: 컨센서스만 반환"""
+    _, consensus, url = fetch_naver(stock_code)
+    return consensus, url
 
 
 # ───────────────────────── 수집·계산 ─────────────────────────
@@ -235,15 +248,26 @@ def latest_annual_year(dart: Dart, corp: str) -> int:
     raise DartError("최근 3년 내 사업보고서 재무제표를 찾지 못했습니다.")
 
 
-def collect_actuals(dart: Dart, corp: str, end_year: int, n: int, log=print) -> list[YearRow]:
+def collect_actuals(dart: Dart, corp: str, end_year: int, n: int, log=print,
+                    naver_actual: dict[int, dict] | None = None) -> list[YearRow]:
+    """실적 수집. 연도별로 아래 순서대로 채운다.
+      1) DART 해당 연도 사업보고서
+      2) DART 다음 연도 사업보고서의 '전기' 값
+      3) 네이버 증권 연간 실적
+      4) 모두 없으면 'DART, NAVER에 데이터 없음'"""
+    naver_actual = naver_actual or {}
     years = list(range(end_year - n + 1, end_year + 1))
     raw: dict[int, dict] = {}
     for y in years:
         log(f"  · {y} 사업보고서 조회")
         rows, fs = dart.financials(corp, y)
-        raw[y] = {"fin": parse_fin(rows) if rows else None, "fs": fs,
-                  "shares": dart.shares(corp, y) if rows else None,
-                  "dps": dart.dps(corp, y) if rows else None}
+        raw[y] = {"fin": parse_fin(rows) if rows else None, "fs": fs}
+    # 다음 해 보고서(마지막 연도 다음 해는 아직 없음)도 '전기' 값 확인용으로 사용
+    for y in years:
+        need_prev = raw[y]["fin"] is None and raw.get(y + 1, {}).get("fin")
+        if raw[y]["fin"] or need_prev:
+            raw[y]["shares"] = dart.shares(corp, y)
+            raw[y]["dps"] = dart.dps(corp, y)
 
     # 액면분할·무상증자 환산계수: Y년 EPS(Y년 보고서) ÷ Y년 EPS(Y+1년 보고서의 전기값)
     step = {}
@@ -265,22 +289,48 @@ def collect_actuals(dart: Dart, corp: str, end_year: int, n: int, log=print) -> 
     for y in years:
         d = raw[y]
         row = YearRow(year=y, kind="A", fs={"CFS": "연결", "OFS": "별도"}.get(d["fs"], ""))
-        if not d["fin"]:
-            row.notes.append("사업보고서 재무제표 없음")
-            out.append(row)
-            continue
-        f, k = d["fin"], factor[y]
-        row.ni, row.equity = f["cur"]["ni"], f["cur"]["equity"]
-        row.eps = f["cur"]["eps"] / k if f["cur"]["eps"] is not None else None
-        row.shares = d["shares"] * k if d["shares"] else None
-        row.bps = row.equity / row.shares if row.equity and row.shares else None
-        row.dps = d["dps"] / k if d["dps"] is not None else None
-        prev_eq = f["prev"]["equity"]
-        if row.ni is not None and row.equity:
-            base = (row.equity + prev_eq) / 2 if prev_eq else row.equity
-            row.roe = row.ni / base * 100
-        if abs(k - 1) > 1e-9:
-            row.notes.append(f"주식수 변동 환산(÷{k:,.4g})")
+        k = factor[y]
+        nxt = raw.get(y + 1, {})
+        if d["fin"]:
+            f = d["fin"]
+            row.ni, row.equity = f["cur"]["ni"], f["cur"]["equity"]
+            row.eps = f["cur"]["eps"] / k if f["cur"]["eps"] is not None else None
+            prev_eq = f["prev"]["equity"]
+            src = "DART"
+        elif nxt.get("fin"):
+            # 다음 해 보고서의 전기 값은 이미 다음 해 기준으로 환산돼 있음
+            f, k_next = nxt["fin"], factor[y + 1]
+            row.ni, row.equity = f["prev"]["ni"], f["prev"]["equity"]
+            row.eps = f["prev"]["eps"] / k_next if f["prev"]["eps"] is not None else None
+            prev_eq = f["prev2"]["equity"]
+            row.fs = {"CFS": "연결", "OFS": "별도"}.get(nxt["fs"], "")
+            src = "DART"
+            row.notes.append(f"DART {y + 1} 사업보고서 전기값")
+        else:
+            prev_eq, src = None, ""
+
+        if src:
+            shares = d.get("shares")
+            row.shares = shares * k if shares else None
+            row.bps = row.equity / row.shares if row.equity and row.shares else None
+            row.dps = d["dps"] / k if d.get("dps") is not None else None
+            if row.ni is not None and row.equity:
+                base = (row.equity + prev_eq) / 2 if prev_eq else row.equity
+                row.roe = row.ni / base * 100
+            if abs(k - 1) > 1e-9:
+                row.notes.append(f"주식수 변동 환산(÷{k:,.4g})")
+
+        # 비어 있는 항목은 네이버 증권 실적으로 보완
+        nv = naver_actual.get(y, {})
+        filled = []
+        for field, label in (("eps", "EPS"), ("bps", "BPS"), ("roe", "ROE"), ("dps", "DPS"), ("ni", "순이익")):
+            if getattr(row, field) is None and nv.get(field) is not None:
+                setattr(row, field, nv[field])
+                filled.append(label)
+        if filled:
+            row.notes.append(("네이버 금융: " + ", ".join(filled)) if src else "네이버 금융 데이터")
+        if not src and not filled:
+            row.notes.append("DART, NAVER에 데이터 없음")
         out.append(row)
     return out
 
@@ -392,6 +442,9 @@ def write_xls(path: str, stock_code: str, name: str, rows: list[YearRow], assume
         ("BPS(실적)", "지배기업 소유주지분 ÷ (발행주식총수 − 자기주식수), 보통주+우선주 기준"),
         ("ROE(실적)", "지배주주순이익 ÷ 평균 지배기업 소유주지분(기초·기말) × 100"),
         ("주식수 변동", "액면분할·무상증자 등은 다음 해 보고서의 전기 EPS와 비교해 과거 주당 값을 자동 환산"),
+        ("실적 보완 순서", "① DART 해당 연도 사업보고서 → ② DART 다음 연도 보고서의 전기값 → "
+                      "③ 네이버 증권 연간 실적 → ④ 없으면 'DART, NAVER에 데이터 없음' (비고란에 출처 표시)"),
+        ("네이버 값 주의", "네이버 증권 값은 네이버(FnGuide) 기준으로 계산된 값이라 DART 기준 계산과 조금 다를 수 있음"),
         ("컨센서스(E)", f"네이버 증권 연간 재무 컨센서스 ({cons_note})"),
         ("컨센서스 URL", cons_url),
         ("자체추정(M)", "EPS = ROE가정 × 전년 BPS, BPS = 전년 BPS + EPS − DPS, DPS = EPS × 평균 배당성향"),
@@ -422,23 +475,25 @@ def run(stock_code: str, api_key: str, years: int = 10, forecast_years: int = 3,
     log("[1/3] DART 고유번호 확인")
     corp, name = dart.find_corp(code)
     log(f"      {name} ({code})")
-    end = end_year or latest_annual_year(dart, corp)
-    actuals = collect_actuals(dart, corp, end, years, log=log)
-
-    log("[2/3] 네이버 증권 컨센서스 조회")
+    log("[2/3] 네이버 증권 조회 (실적 보완 + 컨센서스)")
     try:
-        consensus, cons_url = fetch_consensus(code)
+        naver_actual, consensus, cons_url = fetch_naver(code)
         cons_note = f"{len(consensus)}개 연도 수집" if consensus else "추정치 없음"
-    except Exception as e:  # 컨센서스 실패해도 자체추정으로 계속
-        consensus, cons_url, cons_note = {}, "", f"수집 실패: {e}"
-    log(f"      {cons_note}")
+        log(f"      실적 {sorted(naver_actual) or '없음'} / 컨센서스 {sorted(consensus) or '없음'}")
+    except Exception as e:  # 네이버 실패해도 DART + 자체추정으로 계속
+        naver_actual, consensus, cons_url, cons_note = {}, {}, "", f"수집 실패: {e}"
+        log(f"      {cons_note}")
+
+    log("[3/3] DART 사업보고서 조회")
+    end = end_year or latest_annual_year(dart, corp)
+    actuals = collect_actuals(dart, corp, end, years, log=log, naver_actual=naver_actual)
     fc, assume = build_forecast(actuals, consensus, forecast_years)
 
     rows = actuals + fc
     path = out or os.path.join(out_dir, f"{code}_{re.sub(r'[^0-9A-Za-z가-힣]', '', name)}_EPS_BPS_ROE.xls")
     write_xls(path, code, name, rows, assume, cons_url, cons_note)
 
-    log("[3/3] 결과")
+    log("결과")
     log(f"{'연도':>8} {'구분':<6} {'EPS':>10} {'BPS':>10} {'ROE(%)':>8}  비고")
     f = lambda v, d=0: "-" if v is None else f"{v:,.{d}f}"
     for r in rows:
